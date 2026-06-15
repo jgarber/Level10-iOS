@@ -7,9 +7,69 @@
 
 import SwiftUI
 
+private let gameCoordinateSpaceName = "gameCoordinateSpace"
+
+private struct FlyingCard: Identifiable {
+    let id = UUID()
+    let card: Card
+    let sourceCenter: CGPoint
+    let targetCenter: CGPoint
+    let sourceScale: CGFloat
+    let targetScale: CGFloat
+}
+
+private struct DrawPileFramePreferenceKey: PreferenceKey {
+    static var defaultValue: CGRect?
+    
+    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
+        value = nextValue() ?? value
+    }
+}
+
+private struct HandCardFramePreferenceKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] = [:]
+    
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+private struct NewCardFramePreferenceKey: PreferenceKey {
+    static var defaultValue: CGRect?
+    
+    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
+        value = nextValue() ?? value
+    }
+}
+
+private struct DiscardPileFramePreferenceKey: PreferenceKey {
+    static var defaultValue: CGRect?
+    
+    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
+        value = nextValue() ?? value
+    }
+}
+
+private struct HandAreaFramePreferenceKey: PreferenceKey {
+    static var defaultValue: CGRect?
+    
+    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
+        value = nextValue() ?? value
+    }
+}
+
 struct GameView: View {
     @EnvironmentObject var viewModel: GameViewModel
     @State var displayScores = false
+    @State private var drawPileFrame: CGRect?
+    @State private var selectedCardFrames: [Int: CGRect] = [:]
+    @State private var newCardFrame: CGRect?
+    @State private var discardPileFrame: CGRect?
+    @State private var freezeDiscardPileTopCard = false
+    @State private var frozenDiscardPileTopCard: Card?
+    @State private var handAreaFrame: CGRect?
+    @State private var flyingCard: FlyingCard?
+    @State private var flyingCardAtTarget = false
     
     private var smallSize = DeviceTypes.ScreenSize.maxLength < 800
     
@@ -71,13 +131,19 @@ struct GameView: View {
                     } label: {
                         CardBackView()
                     }
+                    .background {
+                        GeometryReader { geometry in
+                            Color.clear.preference(key: DrawPileFramePreferenceKey.self,
+                                                   value: geometry.frame(in: .named(gameCoordinateSpaceName)))
+                        }
+                    }
                     
                     Spacer()
                     
                     Button {
                         onTapDiscardPile()
                     } label: {
-                        if let discardTop = viewModel.discardPileTopCard {
+                        if let discardTop = displayedDiscardPileTopCard {
                             CardView(card: discardTop)
                         } else {
                             ZStack {
@@ -90,6 +156,12 @@ struct GameView: View {
                                     .foregroundColor(.violet400)
                             }
                             .frame(width: 80, height: 112)
+                        }
+                    }
+                    .background {
+                        GeometryReader { geometry in
+                            Color.clear.preference(key: DiscardPileFramePreferenceKey.self,
+                                                   value: geometry.frame(in: .named(gameCoordinateSpaceName)))
                         }
                     }
                     
@@ -120,6 +192,12 @@ struct GameView: View {
                                 .overlay { viewModel.newCardSelected ? RoundedRectangle(cornerRadius: 13).fill(.white).opacity(0.5) : nil }
                                 .scaleEffect(0.65)
                                 .frame(width: 54, height: 74)
+                                .background {
+                                    GeometryReader { geometry in
+                                        Color.clear.preference(key: NewCardFramePreferenceKey.self,
+                                                               value: geometry.frame(in: .named(gameCoordinateSpaceName)))
+                                    }
+                                }
                         }
                     }
                     
@@ -135,10 +213,22 @@ struct GameView: View {
                                     .overlay { viewModel.selectedIndices.contains(i) ? RoundedRectangle(cornerRadius: 13).fill(.white).opacity(0.5) : nil }
                                     .scaleEffect(0.65)
                                     .frame(width: 54, height: 74)
+                                    .background {
+                                        GeometryReader { geometry in
+                                            Color.clear.preference(key: HandCardFramePreferenceKey.self,
+                                                                   value: [i: geometry.frame(in: .named(gameCoordinateSpaceName))])
+                                        }
+                                    }
                             }
                         }
                     }
                     .frame(width: 296)
+                }
+                .background {
+                    GeometryReader { geometry in
+                        Color.clear.preference(key: HandAreaFramePreferenceKey.self,
+                                               value: geometry.frame(in: .named(gameCoordinateSpaceName)))
+                    }
                 }
                 .padding(.horizontal)
                 .padding(.bottom)
@@ -228,6 +318,13 @@ struct GameView: View {
                 }
             }
         }
+        .coordinateSpace(name: gameCoordinateSpaceName)
+        .onPreferenceChange(DrawPileFramePreferenceKey.self) { drawPileFrame = $0 }
+        .onPreferenceChange(HandCardFramePreferenceKey.self) { selectedCardFrames = $0 }
+        .onPreferenceChange(NewCardFramePreferenceKey.self) { newCardFrame = $0 }
+        .onPreferenceChange(DiscardPileFramePreferenceKey.self) { discardPileFrame = $0 }
+        .onPreferenceChange(HandAreaFramePreferenceKey.self) { handAreaFrame = $0 }
+        .overlay { flyingCardOverlay() }
         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local).onEnded({ value in
             if value.translation.width > 50 {
                 withAnimation {
@@ -241,6 +338,22 @@ struct GameView: View {
                 withAnimation { displayScores = true }
             }
         }))
+    }
+    
+    private func flyingCardOverlay() -> some View {
+        ZStack {
+            if let flyingCard = flyingCard {
+                CardView(card: flyingCard.card)
+                    .scaleEffect(flyingCardAtTarget ? flyingCard.targetScale : flyingCard.sourceScale)
+                    .position(flyingCardAtTarget ? flyingCard.targetCenter : flyingCard.sourceCenter)
+                    .allowsHitTesting(false)
+                    .zIndex(2)
+            }
+        }
+    }
+    
+    private var displayedDiscardPileTopCard: Card? {
+        freezeDiscardPileTopCard ? frozenDiscardPileTopCard : viewModel.discardPileTopCard
     }
     
     private func playerTable(_ playerId: String) -> some View {
@@ -389,9 +502,24 @@ struct GameView: View {
         
         Task {
             do {
-                try await NetworkManager.shared.drawCard(source: source)
+                let sourceFrame = drawSourceFrame(source)
+                let drawnCard = try await NetworkManager.shared.drawCard(source: source)
+                
+                await MainActor.run {
+                    let targetFrame = newCardFrame ?? handAreaFrame
+                    if let sourceFrame = sourceFrame, let targetFrame = targetFrame {
+                        startCardAnimation(card: drawnCard,
+                                           sourceFrame: sourceFrame,
+                                           targetFrame: targetFrame,
+                                           sourceScale: 1.0,
+                                           targetScale: 0.65)
+                    }
+                }
             } catch {
-                withAnimation { viewModel.error = "An unexpected error occurred. Please try force quitting the app and then try again 🤯" }
+                if error is CardDrawError { return }
+                await MainActor.run {
+                    withAnimation { viewModel.error = "An unexpected error occurred. Please try force quitting the app and then try again 🤯" }
+                }
             }
         }
         
@@ -438,9 +566,34 @@ struct GameView: View {
             
             Task {
                 do {
-                    try await NetworkManager.shared.discardCard(card: viewModel.selectedCards.first!, playerToSkip: nil)
+                    let discardedCard = viewModel.selectedCards.first!
+                    let sourceFrame = selectedDiscardSourceFrame()
+                    let targetFrame = discardPileFrame
+                    let discardPileTopCardBeforeDiscard = viewModel.discardPileTopCard
+                    
+                    try await NetworkManager.shared.discardCard(card: discardedCard, playerToSkip: nil)
+                    
+                    await MainActor.run {
+                        if let sourceFrame = sourceFrame, let targetFrame = targetFrame {
+                            freezeDiscardPileTopCard = true
+                            frozenDiscardPileTopCard = discardPileTopCardBeforeDiscard
+                            startCardAnimation(card: discardedCard,
+                                               sourceFrame: sourceFrame,
+                                               targetFrame: targetFrame,
+                                               sourceScale: 0.65,
+                                               targetScale: 1.0)
+                            
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                                freezeDiscardPileTopCard = false
+                                frozenDiscardPileTopCard = nil
+                            }
+                        }
+                    }
                 } catch {
-                    withAnimation { viewModel.error = "An unexpected error occurred. Please try force quitting the app and then try again 🤯" }
+                    if error is DiscardError { return }
+                    await MainActor.run {
+                        withAnimation { viewModel.error = "An unexpected error occurred. Please try force quitting the app and then try again 🤯" }
+                    }
                 }
             }
         }
@@ -472,6 +625,48 @@ struct GameView: View {
         guard viewModel.currentPlayer == UserManager.shared.id else { return }
         guard viewModel.selectedIndices.count > 0 || viewModel.newCardSelected else { return }
         viewModel.addToTable(groupIndex)
+    }
+    
+    private func drawSourceFrame(_ source: DrawSource) -> CGRect? {
+        switch source {
+        case .drawPile:
+            return drawPileFrame
+        case .discardPile:
+            return discardPileFrame
+        }
+    }
+    
+    private func selectedDiscardSourceFrame() -> CGRect? {
+        if viewModel.newCardSelected {
+            return newCardFrame
+        }
+        
+        guard let selectedIndex = viewModel.selectedIndices.first else { return nil }
+        return selectedCardFrames[selectedIndex]
+    }
+    
+    private func startCardAnimation(card: Card,
+                                    sourceFrame: CGRect,
+                                    targetFrame: CGRect,
+                                    sourceScale: CGFloat,
+                                    targetScale: CGFloat) {
+        flyingCardAtTarget = false
+        flyingCard = FlyingCard(card: card,
+                                sourceCenter: CGPoint(x: sourceFrame.midX, y: sourceFrame.midY),
+                                targetCenter: CGPoint(x: targetFrame.midX, y: targetFrame.midY),
+                                sourceScale: sourceScale,
+                                targetScale: targetScale)
+        
+        DispatchQueue.main.async {
+            withAnimation(.easeInOut(duration: 0.35)) {
+                flyingCardAtTarget = true
+            }
+        }
+        
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            flyingCard = nil
+            flyingCardAtTarget = false
+        }
     }
 }
 

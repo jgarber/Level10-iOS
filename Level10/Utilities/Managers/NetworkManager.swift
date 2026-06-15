@@ -211,12 +211,16 @@ final class NetworkManager {
         
         let params = DiscardParams(card: card, playerToSkip: playerToSkip)
         
-        channel.push(.discard, payload: params.toDict(), with: decoder) { (result: Result<HandUpdatedPayload, GameCreationError>) in
-            switch result {
-            case .success(let payload):
-                NotificationCenter.default.post(name: .handDidUpdate, object: nil, userInfo: ["hand": payload.hand])
-            case .failure(let error):
-                NotificationCenter.default.post(name: .didReceiveDiscardError, object: nil, userInfo: ["error": error])
+        try await withCheckedThrowingContinuation { continuation in
+            channel.push(.discard, payload: params.toDict(), with: decoder) { (result: Result<HandUpdatedPayload, DiscardError>) in
+                switch result {
+                case .success(let payload):
+                    NotificationCenter.default.post(name: .handDidUpdate, object: nil, userInfo: ["hand": payload.hand])
+                    continuation.resume()
+                case .failure(let error):
+                    NotificationCenter.default.post(name: .didReceiveDiscardError, object: nil, userInfo: ["error": error])
+                    continuation.resume(throwing: error)
+                }
             }
         }
     }
@@ -226,17 +230,21 @@ final class NetworkManager {
      
      - Throws: `NetworkError.socketNotConnected` if the socket wasn't properly created for some reason.
      */
-    func drawCard(source: DrawSource) async throws {
+    func drawCard(source: DrawSource) async throws -> Card {
         guard let socket = socket, let channel = gameChannel else { throw NetworkError.socketNotConnected }
         if !socket.isConnected { try await connectSocket() }
         let params = DrawCardParams(source: source)
         
-        channel.push(.drawCard, payload: params.toDict(), with: decoder) { (result: Result<CardPayload, CardDrawError>) in
-            switch result {
-            case .success(let payload):
-                NotificationCenter.default.post(name: .didDrawCard, object: nil, userInfo: ["newCard": payload.card])
-            case .failure(let error):
-                NotificationCenter.default.post(name: .didReceiveCardDrawError, object: nil, userInfo: ["error": error])
+        return try await withCheckedThrowingContinuation { continuation in
+            channel.push(.drawCard, payload: params.toDict(), with: decoder) { (result: Result<CardPayload, CardDrawError>) in
+                switch result {
+                case .success(let payload):
+                    NotificationCenter.default.post(name: .didDrawCard, object: nil, userInfo: ["newCard": payload.card])
+                    continuation.resume(returning: payload.card)
+                case .failure(let error):
+                    NotificationCenter.default.post(name: .didReceiveCardDrawError, object: nil, userInfo: ["error": error])
+                    continuation.resume(throwing: error)
+                }
             }
         }
     }
