@@ -37,6 +37,8 @@ final class UserManager {
             } else {
                 let _ = removeToken()
             }
+        } else {
+            removeId()
         }
     }
     
@@ -155,12 +157,19 @@ final class UserManager {
         
         let status = SecItemDelete(removeQuery)
         
-        if status == errSecSuccess {
+        if status == errSecSuccess || status == errSecItemNotFound {
             self.token = nil
+            removeId()
             return true
         } else {
             return false
         }
+    }
+    
+    private func removeId() {
+        self.id = nil
+        var configuration = Configuration()
+        UserDefaults.standard.removeObject(forKey: configuration.environment.userIdKey)
     }
     
     private func setId(_ id: String) {
