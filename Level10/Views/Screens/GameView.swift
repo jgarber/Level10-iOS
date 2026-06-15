@@ -9,13 +9,23 @@ import SwiftUI
 
 private let gameCoordinateSpaceName = "gameCoordinateSpace"
 
+private enum FlyingCardFace {
+    case front(Card)
+    case back
+}
+
 private struct FlyingCard: Identifiable {
     let id = UUID()
-    let card: Card
+    let face: FlyingCardFace
     let sourceCenter: CGPoint
     let targetCenter: CGPoint
     let sourceScale: CGFloat
     let targetScale: CGFloat
+}
+
+private struct RecentDiscardPileDrawSource {
+    let id: UUID
+    let card: Card
 }
 
 private struct DrawPileFramePreferenceKey: PreferenceKey {
@@ -30,6 +40,14 @@ private struct HandCardFramePreferenceKey: PreferenceKey {
     static var defaultValue: [Int: CGRect] = [:]
     
     static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+private struct PlayerNameFramePreferenceKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
         value.merge(nextValue(), uniquingKeysWith: { _, new in new })
     }
 }
@@ -63,6 +81,7 @@ struct GameView: View {
     @State var displayScores = false
     @State private var drawPileFrame: CGRect?
     @State private var selectedCardFrames: [Int: CGRect] = [:]
+    @State private var playerNameFrames: [String: CGRect] = [:]
     @State private var newCardFrame: CGRect?
     @State private var discardPileFrame: CGRect?
     @State private var freezeDiscardPileTopCard = false
@@ -70,6 +89,11 @@ struct GameView: View {
     @State private var handAreaFrame: CGRect?
     @State private var flyingCard: FlyingCard?
     @State private var flyingCardAtTarget = false
+    @State private var lastHandCounts: [String: Int] = [:]
+    @State private var previousDiscardPileTopCard: Card?
+    @State private var recentDiscardPileDrawSource: RecentDiscardPileDrawSource?
+    @State private var pendingRemoteDraws: [String: UUID] = [:]
+    @State private var pendingRemoteDiscards: [String: UUID] = [:]
     
     private var smallSize = DeviceTypes.ScreenSize.maxLength < 800
     
@@ -103,6 +127,12 @@ struct GameView: View {
                                     .lineLimit(1)
                                     .frame(maxWidth: 100, alignment: .leading)
                                     .opacity(player.id == viewModel.currentPlayer ? 1.0 : 0.6)
+                                    .background {
+                                        GeometryReader { geometry in
+                                            Color.clear.preference(key: PlayerNameFramePreferenceKey.self,
+                                                                   value: [player.id: geometry.frame(in: .named(gameCoordinateSpaceName))])
+                                        }
+                                    }
                             
                                 Spacer()
                                 
@@ -321,9 +351,20 @@ struct GameView: View {
         .coordinateSpace(name: gameCoordinateSpaceName)
         .onPreferenceChange(DrawPileFramePreferenceKey.self) { drawPileFrame = $0 }
         .onPreferenceChange(HandCardFramePreferenceKey.self) { selectedCardFrames = $0 }
+        .onPreferenceChange(PlayerNameFramePreferenceKey.self) { playerNameFrames = $0 }
         .onPreferenceChange(NewCardFramePreferenceKey.self) { newCardFrame = $0 }
         .onPreferenceChange(DiscardPileFramePreferenceKey.self) { discardPileFrame = $0 }
         .onPreferenceChange(HandAreaFramePreferenceKey.self) { handAreaFrame = $0 }
+        .onAppear {
+            lastHandCounts = viewModel.handCounts
+            previousDiscardPileTopCard = viewModel.discardPileTopCard
+        }
+        .onChange(of: viewModel.handCounts) { handCounts in
+            handleHandCountChange(handCounts)
+        }
+        .onChange(of: viewModel.discardPileTopCard) { discardPileTopCard in
+            handleDiscardPileTopChange(discardPileTopCard)
+        }
         .overlay { flyingCardOverlay() }
         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local).onEnded({ value in
             if value.translation.width > 50 {
@@ -343,11 +384,18 @@ struct GameView: View {
     private func flyingCardOverlay() -> some View {
         ZStack {
             if let flyingCard = flyingCard {
-                CardView(card: flyingCard.card)
-                    .scaleEffect(flyingCardAtTarget ? flyingCard.targetScale : flyingCard.sourceScale)
-                    .position(flyingCardAtTarget ? flyingCard.targetCenter : flyingCard.sourceCenter)
-                    .allowsHitTesting(false)
-                    .zIndex(2)
+                Group {
+                    switch flyingCard.face {
+                    case .front(let card):
+                        CardView(card: card)
+                    case .back:
+                        CardBackView()
+                    }
+                }
+                .scaleEffect(flyingCardAtTarget ? flyingCard.targetScale : flyingCard.sourceScale)
+                .position(flyingCardAtTarget ? flyingCard.targetCenter : flyingCard.sourceCenter)
+                .allowsHitTesting(false)
+                .zIndex(2)
             }
         }
     }
@@ -627,6 +675,131 @@ struct GameView: View {
         viewModel.addToTable(groupIndex)
     }
     
+    private func handleHandCountChange(_ handCounts: [String: Int]) {
+        defer { lastHandCounts = handCounts }
+        
+        guard !lastHandCounts.isEmpty else { return }
+        
+        for (playerId, count) in handCounts {
+            guard playerId != UserManager.shared.id,
+                  let previousCount = lastHandCounts[playerId]
+            else { continue }
+            
+            if count > previousCount {
+                scheduleRemoteDrawAnimation(playerId: playerId)
+            } else if count < previousCount {
+                scheduleRemoteDiscardAnimation(playerId: playerId)
+            }
+        }
+    }
+    
+    private func handleDiscardPileTopChange(_ discardPileTopCard: Card?) {
+        let oldDiscardPileTopCard = previousDiscardPileTopCard
+        defer { previousDiscardPileTopCard = discardPileTopCard }
+        
+        if let playerId = pendingRemoteDraws.keys.first {
+            pendingRemoteDraws.removeValue(forKey: playerId)
+            animateRemoteDraw(playerId: playerId, sourceFrame: discardPileFrame, face: remoteDrawDiscardFace(oldDiscardPileTopCard))
+            return
+        }
+        
+        if let playerId = pendingRemoteDiscards.keys.first {
+            pendingRemoteDiscards.removeValue(forKey: playerId)
+            animateRemoteDiscard(playerId: playerId,
+                                 face: discardPileTopCard.map { .front($0) } ?? .back,
+                                 previousDiscardPileTopCard: oldDiscardPileTopCard)
+            return
+        }
+        
+        if let oldDiscardPileTopCard = oldDiscardPileTopCard {
+            rememberRecentDiscardPileDrawSource(card: oldDiscardPileTopCard)
+        }
+    }
+    
+    private func scheduleRemoteDrawAnimation(playerId: String) {
+        if let recentDiscardPileDrawSource = recentDiscardPileDrawSource {
+            self.recentDiscardPileDrawSource = nil
+            animateRemoteDraw(playerId: playerId,
+                              sourceFrame: discardPileFrame,
+                              face: .front(recentDiscardPileDrawSource.card))
+            return
+        }
+        
+        let animationId = UUID()
+        pendingRemoteDraws[playerId] = animationId
+        
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            guard pendingRemoteDraws[playerId] == animationId else { return }
+            pendingRemoteDraws.removeValue(forKey: playerId)
+            animateRemoteDraw(playerId: playerId, sourceFrame: drawPileFrame, face: .back)
+        }
+    }
+    
+    private func scheduleRemoteDiscardAnimation(playerId: String) {
+        let animationId = UUID()
+        pendingRemoteDiscards[playerId] = animationId
+        
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            guard pendingRemoteDiscards[playerId] == animationId else { return }
+            pendingRemoteDiscards.removeValue(forKey: playerId)
+            animateRemoteDiscard(playerId: playerId,
+                                 face: .back,
+                                 previousDiscardPileTopCard: previousDiscardPileTopCard)
+        }
+    }
+    
+    private func rememberRecentDiscardPileDrawSource(card: Card) {
+        let candidate = RecentDiscardPileDrawSource(id: UUID(), card: card)
+        recentDiscardPileDrawSource = candidate
+        
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard recentDiscardPileDrawSource?.id == candidate.id else { return }
+            recentDiscardPileDrawSource = nil
+        }
+    }
+    
+    private func animateRemoteDraw(playerId: String, sourceFrame: CGRect?, face: FlyingCardFace) {
+        guard let sourceFrame = sourceFrame,
+              let targetFrame = playerNameFrames[playerId]
+        else { return }
+        
+        startCardAnimation(face: face,
+                           sourceFrame: sourceFrame,
+                           targetFrame: targetFrame,
+                           sourceScale: 1.0,
+                           targetScale: 0.25)
+    }
+    
+    private func animateRemoteDiscard(playerId: String,
+                                      face: FlyingCardFace,
+                                      previousDiscardPileTopCard: Card?) {
+        guard let sourceFrame = playerNameFrames[playerId],
+              let targetFrame = discardPileFrame
+        else { return }
+        
+        freezeDiscardPileTopCard = true
+        frozenDiscardPileTopCard = previousDiscardPileTopCard
+        
+        startCardAnimation(face: face,
+                           sourceFrame: sourceFrame,
+                           targetFrame: targetFrame,
+                           sourceScale: 0.25,
+                           targetScale: 1.0)
+        
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            freezeDiscardPileTopCard = false
+            frozenDiscardPileTopCard = nil
+        }
+    }
+    
+    private func remoteDrawDiscardFace(_ oldDiscardPileTopCard: Card?) -> FlyingCardFace {
+        if let oldDiscardPileTopCard = oldDiscardPileTopCard {
+            return .front(oldDiscardPileTopCard)
+        } else {
+            return .back
+        }
+    }
+    
     private func drawSourceFrame(_ source: DrawSource) -> CGRect? {
         switch source {
         case .drawPile:
@@ -650,8 +823,20 @@ struct GameView: View {
                                     targetFrame: CGRect,
                                     sourceScale: CGFloat,
                                     targetScale: CGFloat) {
+        startCardAnimation(face: .front(card),
+                           sourceFrame: sourceFrame,
+                           targetFrame: targetFrame,
+                           sourceScale: sourceScale,
+                           targetScale: targetScale)
+    }
+    
+    private func startCardAnimation(face: FlyingCardFace,
+                                    sourceFrame: CGRect,
+                                    targetFrame: CGRect,
+                                    sourceScale: CGFloat,
+                                    targetScale: CGFloat) {
         flyingCardAtTarget = false
-        flyingCard = FlyingCard(card: card,
+        flyingCard = FlyingCard(face: face,
                                 sourceCenter: CGPoint(x: sourceFrame.midX, y: sourceFrame.midY),
                                 targetCenter: CGPoint(x: targetFrame.midX, y: targetFrame.midY),
                                 sourceScale: sourceScale,
