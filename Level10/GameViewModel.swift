@@ -477,7 +477,7 @@ class GameViewModel: ObservableObject {
         HapticManager.playWarning()
         SoundManager.shared.playNotify()
         let handCounts = Dictionary(uniqueKeysWithValues: game.players.map { ($0.id, 10) })
-        let remainingPlayers = Set(players.map { $0.id })
+        let remainingPlayers = Set(game.players.map { $0.id })
         
         DispatchQueue.main.async { [self] in
             completedLevel = false
