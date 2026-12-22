@@ -709,7 +709,6 @@ class GameViewModel: ObservableObject {
     }
     
     @objc private func onSetTable(_ notification: Notification) {
-        HapticManager.playSuccess()
         SoundManager.shared.playSuccess()
         DispatchQueue.main.async {
             self.completedLevel = true
@@ -728,7 +727,11 @@ class GameViewModel: ObservableObject {
         DispatchQueue.main.async { [self] in
             // A table play can also reduce the hand count by one.
             pendingRemoteDiscard = nil
+            let playerLaidDownLevel = table.keys.contains { self.table[$0] == nil }
             self.table = table
+            if playerLaidDownLevel {
+                HapticManager.playSuccess()
+            }
         }
     }
     
