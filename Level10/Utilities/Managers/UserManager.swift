@@ -30,18 +30,22 @@ final class UserManager {
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier!, category: "UserManager")
     
     private init() {
-        if let token = getStoredToken() {
-            if let id = getId() {
-                self.token = token
-                self.id = id
-            } else {
-                let _ = removeToken()
-            }
-        } else {
+        try? restoreStoredUser()
+    }
+
+    private func restoreStoredUser() throws {
+        guard let token = try getStoredToken() else {
             removeId()
+            return
+        }
+        if let id = getId() {
+            self.token = token
+            self.id = id
+        } else if !removeToken() {
+            throw UserError.storageError
         }
     }
-    
+
     /**
      Gets the user's token or creates a new one. This function should only be used when establishing a socket connection.
      Once it has been established, the `token` and `id` class properties should be used instead.
@@ -54,10 +58,12 @@ final class UserManager {
      - Returns: A string containing the user's token
      */
     func getToken() async throws -> String {
-        if let token = token { return token }
-        
+        if let token { return token }
+        try restoreStoredUser()
+        if let token { return token }
         try await createUser()
-        return self.token!
+        guard let token else { throw UserError.storageError }
+        return token
     }
     
     /**
@@ -89,7 +95,7 @@ final class UserManager {
     func refreshToken() {
         Task { [weak self] in
             guard let self = self else { return }
-            let _ = removeToken()
+            guard removeToken() else { return }
             if let _ = try? await createUser(), let token = self.token {
                 NotificationCenter.default.post(name: .didSetToken, object: nil, userInfo: ["token": token])
             }
@@ -123,7 +129,7 @@ final class UserManager {
         return UserDefaults.standard.string(forKey: configuration.environment.userIdKey)
     }
     
-    private func getStoredToken() -> String? {
+    private func getStoredToken() throws -> String? {
         var configuration = Configuration()
         var ref: AnyObject?
         
@@ -135,16 +141,15 @@ final class UserManager {
         
         let status = SecItemCopyMatching(getQuery, &ref)
         
-        if status != errSecSuccess {
-            self.logger.error("User token fetch failed: \(SecCopyErrorMessageString(status, nil) ?? "Unknown error" as CFString)")
-            return nil
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else {
+            logger.error("User token fetch failed: \(SecCopyErrorMessageString(status, nil) ?? "Unknown error" as CFString)")
+            throw UserError.storageError
         }
-        
-        if let result = ref as? Data {
-            return String(data: result, encoding: .utf8)
+        guard let data = ref as? Data, let token = String(data: data, encoding: .utf8) else {
+            throw UserError.storageError
         }
-        
-        return nil
+        return token
     }
     
     private func removeToken() -> Bool {
