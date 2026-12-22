@@ -730,7 +730,7 @@ class GameViewModel: ObservableObject {
             let playerLaidDownLevel = table.keys.contains { self.table[$0] == nil }
             self.table = table
             if playerLaidDownLevel {
-                HapticManager.playSuccess()
+                HapticManager.playMeld()
             }
         }
     }
