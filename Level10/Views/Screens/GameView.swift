@@ -14,18 +14,64 @@ private enum FlyingCardFace {
     case back
 }
 
-private struct FlyingCard: Identifiable {
-    let id = UUID()
+private struct CardFlight {
     let face: FlyingCardFace
-    let sourceCenter: CGPoint
-    let targetCenter: CGPoint
+    let source: CGPoint
+    let target: CGPoint
     let sourceScale: CGFloat
     let targetScale: CGFloat
+    var revealsFace = false
 }
 
-private struct RecentDiscardPileDrawSource {
-    let id: UUID
-    let card: Card
+private struct FlyingCardView: View, Animatable {
+    let flight: CardFlight
+    var progress: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    private var reveal: CGFloat {
+        flight.revealsFace ? min(1, max(0, (progress - 0.15) / 0.45)) : 1
+    }
+
+    var body: some View {
+        Group {
+            if case .front(let card) = flight.face, reveal >= 0.5 {
+                CardView(card: card)
+            } else {
+                CardBackView()
+            }
+        }
+        .rotation3DEffect(.degrees(180 * (reveal < 0.5 ? reveal : reveal - 1)), axis: (x: 0, y: 1, z: 0))
+        .scaleEffect(flight.sourceScale + (flight.targetScale - flight.sourceScale) * progress)
+        .position(x: flight.source.x + (flight.target.x - flight.source.x) * progress,
+                  y: flight.source.y + (flight.target.y - flight.source.y) * progress)
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+    }
+}
+
+private struct LocalCardMove: Identifiable {
+    struct Discard {
+        let card: Card
+        let playerToSkip: String?
+        let source: CGRect?
+        let hand: [Card]
+        let newCard: Card?
+        let index: Int?
+    }
+
+    enum Action {
+        case draw(DrawSource)
+        case discard(Discard)
+    }
+
+    let id = UUID()
+    let action: Action
+    let previousDiscard: Card?
+    let previousCount: Int?
 }
 
 private struct DrawPileFramePreferenceKey: PreferenceKey {
@@ -44,7 +90,7 @@ private struct HandCardFramePreferenceKey: PreferenceKey {
     }
 }
 
-private struct PlayerNameFramePreferenceKey: PreferenceKey {
+private struct PlayerHandFramePreferenceKey: PreferenceKey {
     static var defaultValue: [String: CGRect] = [:]
     
     static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
@@ -81,20 +127,42 @@ struct GameView: View {
     @State var displayScores = false
     @State private var drawPileFrame: CGRect?
     @State private var selectedCardFrames: [Int: CGRect] = [:]
-    @State private var playerNameFrames: [String: CGRect] = [:]
+    @State private var playerHandFrames: [String: CGRect] = [:]
     @State private var newCardFrame: CGRect?
     @State private var discardPileFrame: CGRect?
-    @State private var freezeDiscardPileTopCard = false
-    @State private var frozenDiscardPileTopCard: Card?
     @State private var handAreaFrame: CGRect?
-    @State private var flyingCard: FlyingCard?
-    @State private var flyingCardAtTarget = false
-    @State private var lastHandCounts: [String: Int] = [:]
-    @State private var previousDiscardPileTopCard: Card?
-    @State private var recentDiscardPileDrawSource: RecentDiscardPileDrawSource?
-    @State private var pendingRemoteDraws: [String: UUID] = [:]
-    @State private var pendingRemoteDiscards: [String: UUID] = [:]
-    
+    @State private var flight: CardFlight?
+    @State private var flightProgress: CGFloat = 0
+    @State private var localMove: LocalCardMove?
+    @State private var remoteMoves: [RemoteCardMove] = []
+    @State private var remoteFlightStarted = false
+    @State private var localPhase = LocalFlightPhase.waiting
+
+    private enum LocalFlightPhase {
+        case waiting, flying, landed
+    }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private let handGridWidth: CGFloat = 296
+    private let handSpacing: CGFloat = 8
+
+    private var boardBusy: Bool { localMove != nil || !remoteMoves.isEmpty }
+
+    private var localDiscard: LocalCardMove.Discard? {
+        guard case .discard(let discard) = localMove?.action else { return nil }
+        return discard
+    }
+
+    private var displayedHand: [Card] { localDiscard?.hand ?? viewModel.hand }
+
+    private var displayedNewCard: Card? {
+        if let localDiscard { return localDiscard.newCard }
+        return viewModel.newCard
+    }
+
+    private var displayedRoundWinner: Player? { boardBusy ? nil : viewModel.roundWinner }
+
     private var smallSize = DeviceTypes.ScreenSize.maxLength < 800
     
     private var gridItemLayout = [
@@ -127,21 +195,19 @@ struct GameView: View {
                                     .lineLimit(1)
                                     .frame(maxWidth: 100, alignment: .leading)
                                     .opacity(player.id == viewModel.currentPlayer ? 1.0 : 0.6)
-                                    .background {
-                                        GeometryReader { geometry in
-                                            Color.clear.preference(key: PlayerNameFramePreferenceKey.self,
-                                                                   value: [player.id: geometry.frame(in: .named(gameCoordinateSpaceName))])
-                                        }
-                                    }
                             
                                 Spacer()
                                 
-                                let handCount = viewModel.handCounts[player.id]
-                                Text("\(handCount == nil ? "" : "\(handCount!)")")
+                                Text(displayedHandCount(for: player.id).map(String.init) ?? "")
                                     .font(.system(size: 12.0, weight: .semibold, design: .rounded))
                                     .foregroundColor(.violet300)
                                     .frame(width: 16)
-                                
+                                    .background {
+                                        GeometryReader { geometry in
+                                            Color.clear.preference(key: PlayerHandFramePreferenceKey.self,
+                                                                   value: [player.id: geometry.frame(in: .named(gameCoordinateSpaceName))])
+                                        }
+                                    }
                                 self.playerTable(player.id)
                             }
                         }
@@ -210,8 +276,8 @@ struct GameView: View {
                 
                 // MARK: Player hand
                 
-                HStack {
-                    if let newCard = viewModel.newCard {
+                HStack(spacing: handSpacing) {
+                    if let newCard = displayedNewCard {
                         Button {
                             if viewModel.isCurrentPlayer && viewModel.hasDrawn {
                                 HapticManager.playSelectionChanged()
@@ -219,9 +285,10 @@ struct GameView: View {
                             }
                         } label: {
                             CardView(card: newCard)
-                                .overlay { viewModel.newCardSelected ? RoundedRectangle(cornerRadius: 13).fill(.white).opacity(0.5) : nil }
+                                .overlay { selectionHighlight(localDiscard.map { $0.index == nil } ?? viewModel.newCardSelected) }
                                 .scaleEffect(0.65)
                                 .frame(width: 54, height: 74)
+                                .opacity(newCardIsInFlight ? 0 : 1)
                                 .background {
                                     GeometryReader { geometry in
                                         Color.clear.preference(key: NewCardFramePreferenceKey.self,
@@ -229,20 +296,23 @@ struct GameView: View {
                                     }
                                 }
                         }
+                        .transition(.identity)
                     }
                     
                     LazyVGrid(columns: gridItemLayout, spacing: 8.0) {
-                        ForEach(viewModel.hand.indices, id: \.self) { i in
+                        ForEach(handSlots) { slot in
+                            let i = slot.index
                             Button {
                                 if viewModel.isCurrentPlayer && viewModel.hasDrawn {
                                     HapticManager.playSelectionChanged()
                                     viewModel.toggleIndexSelected(i)
                                 }
                             } label: {
-                                CardView(card: viewModel.hand[i])
-                                    .overlay { viewModel.selectedIndices.contains(i) ? RoundedRectangle(cornerRadius: 13).fill(.white).opacity(0.5) : nil }
+                                CardView(card: slot.card)
+                                    .overlay { selectionHighlight(localDiscard.map { $0.index == i } ?? viewModel.selectedIndices.contains(i)) }
                                     .scaleEffect(0.65)
                                     .frame(width: 54, height: 74)
+                                    .opacity(localPhase != .waiting && localDiscard?.index == i ? 0 : 1)
                                     .background {
                                         GeometryReader { geometry in
                                             Color.clear.preference(key: HandCardFramePreferenceKey.self,
@@ -250,9 +320,10 @@ struct GameView: View {
                                         }
                                     }
                             }
+                            .transition(.identity)
                         }
                     }
-                    .frame(width: 296)
+                    .frame(width: handGridWidth)
                 }
                 .background {
                     GeometryReader { geometry in
@@ -263,7 +334,12 @@ struct GameView: View {
                 .padding(.horizontal)
                 .padding(.bottom)
             }
-            
+            .allowsHitTesting(!boardBusy)
+
+            if let flight {
+                FlyingCardView(flight: flight, progress: flightProgress)
+            }
+
             // MARK: Error/warning banner
             
             ZStack(alignment: .top) {
@@ -280,7 +356,7 @@ struct GameView: View {
             // MARK: Modals
             
             ZStack(alignment: .bottom) {
-                if let winner = viewModel.roundWinner {
+                if let winner = displayedRoundWinner {
                     Color(uiColor: .systemBackground)
                         .opacity(0.25)
                         .transition(.opacity)
@@ -304,7 +380,7 @@ struct GameView: View {
                     SkipSelectModal(displayModal: $viewModel.selectPlayerToSkip,
                                     players: viewModel.players,
                                     skippedPlayers: viewModel.skippedPlayers) { playerId in
-                        viewModel.skipPlayer(id: playerId)
+                        discardCard(playerToSkip: playerId)
                     }
                     .zIndex(1)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -324,7 +400,9 @@ struct GameView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                         .animation(.easeInOut.delay(0.1), value: viewModel.showLeaveModal)
                 }
-            }.ignoresSafeArea()
+            }
+            .ignoresSafeArea()
+            .animation(.easeInOut, value: displayedRoundWinner?.id)
             
             // MARK: Score Modal
             
@@ -351,21 +429,18 @@ struct GameView: View {
         .coordinateSpace(name: gameCoordinateSpaceName)
         .onPreferenceChange(DrawPileFramePreferenceKey.self) { drawPileFrame = $0 }
         .onPreferenceChange(HandCardFramePreferenceKey.self) { selectedCardFrames = $0 }
-        .onPreferenceChange(PlayerNameFramePreferenceKey.self) { playerNameFrames = $0 }
+        .onPreferenceChange(PlayerHandFramePreferenceKey.self) { playerHandFrames = $0 }
         .onPreferenceChange(NewCardFramePreferenceKey.self) { newCardFrame = $0 }
         .onPreferenceChange(DiscardPileFramePreferenceKey.self) { discardPileFrame = $0 }
         .onPreferenceChange(HandAreaFramePreferenceKey.self) { handAreaFrame = $0 }
-        .onAppear {
-            lastHandCounts = viewModel.handCounts
-            previousDiscardPileTopCard = viewModel.discardPileTopCard
+        .onReceive(viewModel.remoteCardMoves) { remoteMoves.append($0) }
+        .onChange(of: viewModel.cardAnimationReset) { _ in resetCardAnimations() }
+        .task(id: localMove?.id) {
+            if let localMove { await playLocalMove(localMove) }
         }
-        .onChange(of: viewModel.handCounts) { handCounts in
-            handleHandCountChange(handCounts)
+        .task(id: localMove == nil ? remoteMoves.first?.id : nil) {
+            if localMove == nil, let move = remoteMoves.first { await playRemoteMove(move) }
         }
-        .onChange(of: viewModel.discardPileTopCard) { discardPileTopCard in
-            handleDiscardPileTopChange(discardPileTopCard)
-        }
-        .overlay { flyingCardOverlay() }
         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local).onEnded({ value in
             if value.translation.width > 50 {
                 withAnimation {
@@ -381,29 +456,74 @@ struct GameView: View {
         }))
     }
     
-    private func flyingCardOverlay() -> some View {
-        ZStack {
-            if let flyingCard = flyingCard {
-                Group {
-                    switch flyingCard.face {
-                    case .front(let card):
-                        CardView(card: card)
-                    case .back:
-                        CardBackView()
-                    }
-                }
-                .scaleEffect(flyingCardAtTarget ? flyingCard.targetScale : flyingCard.sourceScale)
-                .position(flyingCardAtTarget ? flyingCard.targetCenter : flyingCard.sourceCenter)
-                .allowsHitTesting(false)
-                .zIndex(2)
-            }
+    private struct HandSlot: Identifiable {
+        let id: String
+        let index: Int
+        let card: Card
+    }
+
+    private var handSlots: [HandSlot] {
+        var occurrences: [String: Int] = [:]
+        return displayedHand.enumerated().map { index, card in
+            let face = "\(card.color.rawValue)-\(card.value.rawValue)"
+            let occurrence = occurrences[face, default: 0]
+            occurrences[face] = occurrence + 1
+            return HandSlot(id: "\(face)-\(occurrence)", index: index, card: card)
         }
     }
-    
-    private var displayedDiscardPileTopCard: Card? {
-        freezeDiscardPileTopCard ? frozenDiscardPileTopCard : viewModel.discardPileTopCard
+
+    private func selectionHighlight(_ selected: Bool) -> some View {
+        RoundedRectangle(cornerRadius: 13)
+            .fill(.white)
+            .opacity(selected ? 0.5 : 0)
     }
-    
+
+    private var newCardIsInFlight: Bool {
+        switch localMove?.action {
+        case .draw: return true
+        case .discard(let discard): return localPhase != .waiting && discard.index == nil
+        case nil: return false
+        }
+    }
+
+    private var displayedDiscardPileTopCard: Card? {
+        if let localMove {
+            if case .discard(let discard) = localMove.action, localPhase == .landed {
+                return discard.card
+            }
+            if case .draw = localMove.action, localPhase != .waiting {
+                if let next = remoteMoves.compactMap(discardPresentation).first { return next.previous }
+                return viewModel.discardPileTopCard
+            }
+            return localMove.previousDiscard
+        }
+        for move in remoteMoves {
+            guard let pile = discardPresentation(move) else { continue }
+            return move.id == remoteMoves.first?.id && remoteFlightStarted && pile.isDraw
+                ? pile.next : pile.previous
+        }
+        return viewModel.pendingRemoteDraw ?? viewModel.discardPileTopCard
+    }
+
+    private func discardPresentation(_ move: RemoteCardMove) -> (previous: Card?, next: Card?, isDraw: Bool)? {
+        switch move.action {
+        case .drawFromStock: return nil
+        case .drawFromDiscard(let card, let revealed): return (card, revealed, true)
+        case .discard(let card, let previous): return (previous, card, false)
+        }
+    }
+
+    private func displayedHandCount(for playerId: String) -> Int? {
+        if playerId == UserManager.shared.id, let localMove, localPhase != .landed { return localMove.previousCount }
+        if let hand = remoteMoves.first(where: { $0.hand.playerId == playerId })?.hand {
+            return hand.previousCount
+        }
+        if let hand = viewModel.pendingRemoteDiscard, hand.playerId == playerId {
+            return hand.previousCount
+        }
+        return viewModel.handCounts[playerId]
+    }
+
     private func playerTable(_ playerId: String) -> some View {
         HStack(spacing: 6) {
             let levelGroups = viewModel.levelGroups(player: playerId)
@@ -548,31 +668,9 @@ struct GameView: View {
         
         HapticManager.playMediumImpact()
         
-        Task {
-            do {
-                let sourceFrame = drawSourceFrame(source)
-                let drawnCard = try await NetworkManager.shared.drawCard(source: source)
-                
-                await MainActor.run {
-                    let targetFrame = newCardFrame ?? handAreaFrame
-                    if let sourceFrame = sourceFrame, let targetFrame = targetFrame {
-                        startCardAnimation(card: drawnCard,
-                                           sourceFrame: sourceFrame,
-                                           targetFrame: targetFrame,
-                                           sourceScale: 1.0,
-                                           targetScale: 0.65)
-                    }
-                }
-            } catch {
-                if error is CardDrawError { return }
-                await MainActor.run {
-                    withAnimation { viewModel.error = "An unexpected error occurred. Please try force quitting the app and then try again 🤯" }
-                }
-            }
-        }
-        
+        startLocalMove(.draw(source))
     }
-    
+
     private func onTapDiscardPile() {
         guard viewModel.currentPlayer == UserManager.shared.id else {
             withAnimation { viewModel.error = "Watch it bud! It's not your turn yet 😠" }
@@ -611,42 +709,24 @@ struct GameView: View {
             withAnimation { viewModel.selectPlayerToSkip = true }
         } else {
             HapticManager.playMediumImpact()
-            
-            Task {
-                do {
-                    let discardedCard = viewModel.selectedCards.first!
-                    let sourceFrame = selectedDiscardSourceFrame()
-                    let targetFrame = discardPileFrame
-                    let discardPileTopCardBeforeDiscard = viewModel.discardPileTopCard
-                    
-                    try await NetworkManager.shared.discardCard(card: discardedCard, playerToSkip: nil)
-                    
-                    await MainActor.run {
-                        if let sourceFrame = sourceFrame, let targetFrame = targetFrame {
-                            freezeDiscardPileTopCard = true
-                            frozenDiscardPileTopCard = discardPileTopCardBeforeDiscard
-                            startCardAnimation(card: discardedCard,
-                                               sourceFrame: sourceFrame,
-                                               targetFrame: targetFrame,
-                                               sourceScale: 0.65,
-                                               targetScale: 1.0)
-                            
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                                freezeDiscardPileTopCard = false
-                                frozenDiscardPileTopCard = nil
-                            }
-                        }
-                    }
-                } catch {
-                    if error is DiscardError { return }
-                    await MainActor.run {
-                        withAnimation { viewModel.error = "An unexpected error occurred. Please try force quitting the app and then try again 🤯" }
-                    }
-                }
-            }
+            discardCard(playerToSkip: nil)
         }
     }
-    
+
+    private func discardCard(playerToSkip: String?) {
+        guard !boardBusy, viewModel.isCurrentPlayer, viewModel.selectedCards.count == 1,
+              let card = viewModel.selectedCards.first else { return }
+        if let playerToSkip {
+            guard card.value == .skip, !viewModel.settings.skipNextPlayer,
+                  viewModel.skippablePlayers.contains(playerToSkip) else { return }
+        }
+        let index = viewModel.newCardSelected ? nil : viewModel.selectedIndices.first
+        let source = viewModel.newCardSelected ? newCardFrame : index.flatMap { selectedCardFrames[$0] }
+        let discard = LocalCardMove.Discard(card: card, playerToSkip: playerToSkip, source: source,
+                                            hand: viewModel.hand, newCard: viewModel.newCard, index: index)
+        startLocalMove(.discard(discard))
+    }
+
     private func onTapDrawPile() {
         guard viewModel.currentPlayer == UserManager.shared.id else {
             withAnimation { viewModel.error = "Watch it bud! It's not your turn yet 😠" }
@@ -675,184 +755,124 @@ struct GameView: View {
         viewModel.addToTable(groupIndex)
     }
     
-    private func handleHandCountChange(_ handCounts: [String: Int]) {
-        defer { lastHandCounts = handCounts }
-        
-        guard !lastHandCounts.isEmpty else { return }
-        
-        for (playerId, count) in handCounts {
-            guard playerId != UserManager.shared.id,
-                  let previousCount = lastHandCounts[playerId]
-            else { continue }
-            
-            if count > previousCount {
-                scheduleRemoteDrawAnimation(playerId: playerId)
-            } else if count < previousCount {
-                scheduleRemoteDiscardAnimation(playerId: playerId)
+    private func startLocalMove(_ action: LocalCardMove.Action) {
+        guard !boardBusy else { return }
+        localMove = LocalCardMove(action: action, previousDiscard: viewModel.discardPileTopCard,
+                                  previousCount: UserManager.shared.id.flatMap { viewModel.handCounts[$0] })
+    }
+
+    @MainActor
+    private func playLocalMove(_ move: LocalCardMove) async {
+        do {
+            switch move.action {
+            case .draw(let source):
+                let sourceFrame = source == .drawPile ? drawPileFrame : discardPileFrame
+                let card = try await NetworkManager.shared.drawCard(source: source)
+                guard !Task.isCancelled else { return }
+                if let sourceFrame, let handAreaFrame {
+                    // The new card is centered one half grid plus spacing to the left of the row center.
+                    let target = CGPoint(x: handAreaFrame.midX - (handGridWidth + handSpacing) / 2,
+                                         y: handAreaFrame.midY)
+                    await play(CardFlight(face: .front(card), source: sourceFrame.center, target: target,
+                                          sourceScale: 1, targetScale: 0.65, revealsFace: source == .drawPile)) {
+                        localPhase = .flying
+                    }
+                }
+            case .discard(let discard):
+                try await NetworkManager.shared.discardCard(card: discard.card, playerToSkip: discard.playerToSkip)
+                guard !Task.isCancelled else { return }
+                if let source = discard.source, let target = discardPileFrame {
+                    await play(CardFlight(face: .front(discard.card), source: source.center, target: target.center,
+                                          sourceScale: 0.65, targetScale: 1)) {
+                        localPhase = .flying
+                    }
+                }
+                guard !Task.isCancelled, localMove?.id == move.id else { return }
+                if localPhase == .flying {
+                    // Commit the pile and remove the overlay before reflowing the hand.
+                    flight = nil
+                    localPhase = .landed
+                    try? await Task.sleep(nanoseconds: Self.displayInterval)
+                }
+            }
+        } catch is CardDrawError {
+            // The view model displays the server's error.
+        } catch is DiscardError {
+            // The view model displays the server's error.
+        } catch {
+            if !Task.isCancelled {
+                withAnimation { viewModel.error = "An unexpected error occurred. Please try force quitting the app and then try again 🤯" }
             }
         }
-    }
-    
-    private func handleDiscardPileTopChange(_ discardPileTopCard: Card?) {
-        let oldDiscardPileTopCard = previousDiscardPileTopCard
-        defer { previousDiscardPileTopCard = discardPileTopCard }
-        
-        if let playerId = pendingRemoteDraws.keys.first {
-            pendingRemoteDraws.removeValue(forKey: playerId)
-            animateRemoteDraw(playerId: playerId, sourceFrame: discardPileFrame, face: remoteDrawDiscardFace(oldDiscardPileTopCard))
-            return
+
+        guard !Task.isCancelled, localMove?.id == move.id else { return }
+        flight = nil
+        let reflow = localPhase == .landed && !reduceMotion
+        withAnimation(reflow ? .easeInOut(duration: 0.2) : nil) {
+            localMove = nil
         }
-        
-        if let playerId = pendingRemoteDiscards.keys.first {
-            pendingRemoteDiscards.removeValue(forKey: playerId)
-            animateRemoteDiscard(playerId: playerId,
-                                 face: discardPileTopCard.map { .front($0) } ?? .back,
-                                 previousDiscardPileTopCard: oldDiscardPileTopCard)
-            return
-        }
-        
-        if let oldDiscardPileTopCard = oldDiscardPileTopCard {
-            rememberRecentDiscardPileDrawSource(card: oldDiscardPileTopCard)
-        }
+        localPhase = .waiting
     }
-    
-    private func scheduleRemoteDrawAnimation(playerId: String) {
-        if let recentDiscardPileDrawSource = recentDiscardPileDrawSource {
-            self.recentDiscardPileDrawSource = nil
-            animateRemoteDraw(playerId: playerId,
-                              sourceFrame: discardPileFrame,
-                              face: .front(recentDiscardPileDrawSource.card))
-            return
-        }
-        
-        let animationId = UUID()
-        pendingRemoteDraws[playerId] = animationId
-        
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            guard pendingRemoteDraws[playerId] == animationId else { return }
-            pendingRemoteDraws.removeValue(forKey: playerId)
-            animateRemoteDraw(playerId: playerId, sourceFrame: drawPileFrame, face: .back)
-        }
-    }
-    
-    private func scheduleRemoteDiscardAnimation(playerId: String) {
-        let animationId = UUID()
-        pendingRemoteDiscards[playerId] = animationId
-        
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            guard pendingRemoteDiscards[playerId] == animationId else { return }
-            pendingRemoteDiscards.removeValue(forKey: playerId)
-            animateRemoteDiscard(playerId: playerId,
-                                 face: .back,
-                                 previousDiscardPileTopCard: previousDiscardPileTopCard)
-        }
-    }
-    
-    private func rememberRecentDiscardPileDrawSource(card: Card) {
-        let candidate = RecentDiscardPileDrawSource(id: UUID(), card: card)
-        recentDiscardPileDrawSource = candidate
-        
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            guard recentDiscardPileDrawSource?.id == candidate.id else { return }
-            recentDiscardPileDrawSource = nil
-        }
-    }
-    
-    private func animateRemoteDraw(playerId: String, sourceFrame: CGRect?, face: FlyingCardFace) {
-        guard let sourceFrame = sourceFrame,
-              let targetFrame = playerNameFrames[playerId]
-        else { return }
-        
-        startCardAnimation(face: face,
-                           sourceFrame: sourceFrame,
-                           targetFrame: targetFrame,
-                           sourceScale: 1.0,
-                           targetScale: 0.25)
-    }
-    
-    private func animateRemoteDiscard(playerId: String,
-                                      face: FlyingCardFace,
-                                      previousDiscardPileTopCard: Card?) {
-        guard let sourceFrame = playerNameFrames[playerId],
-              let targetFrame = discardPileFrame
-        else { return }
-        
-        freezeDiscardPileTopCard = true
-        frozenDiscardPileTopCard = previousDiscardPileTopCard
-        
-        startCardAnimation(face: face,
-                           sourceFrame: sourceFrame,
-                           targetFrame: targetFrame,
-                           sourceScale: 0.25,
-                           targetScale: 1.0)
-        
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            freezeDiscardPileTopCard = false
-            frozenDiscardPileTopCard = nil
-        }
-    }
-    
-    private func remoteDrawDiscardFace(_ oldDiscardPileTopCard: Card?) -> FlyingCardFace {
-        if let oldDiscardPileTopCard = oldDiscardPileTopCard {
-            return .front(oldDiscardPileTopCard)
-        } else {
-            return .back
-        }
-    }
-    
-    private func drawSourceFrame(_ source: DrawSource) -> CGRect? {
-        switch source {
-        case .drawPile:
-            return drawPileFrame
-        case .discardPile:
-            return discardPileFrame
-        }
-    }
-    
-    private func selectedDiscardSourceFrame() -> CGRect? {
-        if viewModel.newCardSelected {
-            return newCardFrame
-        }
-        
-        guard let selectedIndex = viewModel.selectedIndices.first else { return nil }
-        return selectedCardFrames[selectedIndex]
-    }
-    
-    private func startCardAnimation(card: Card,
-                                    sourceFrame: CGRect,
-                                    targetFrame: CGRect,
-                                    sourceScale: CGFloat,
-                                    targetScale: CGFloat) {
-        startCardAnimation(face: .front(card),
-                           sourceFrame: sourceFrame,
-                           targetFrame: targetFrame,
-                           sourceScale: sourceScale,
-                           targetScale: targetScale)
-    }
-    
-    private func startCardAnimation(face: FlyingCardFace,
-                                    sourceFrame: CGRect,
-                                    targetFrame: CGRect,
-                                    sourceScale: CGFloat,
-                                    targetScale: CGFloat) {
-        flyingCardAtTarget = false
-        flyingCard = FlyingCard(face: face,
-                                sourceCenter: CGPoint(x: sourceFrame.midX, y: sourceFrame.midY),
-                                targetCenter: CGPoint(x: targetFrame.midX, y: targetFrame.midY),
-                                sourceScale: sourceScale,
-                                targetScale: targetScale)
-        
-        DispatchQueue.main.async {
-            withAnimation(.easeInOut(duration: 0.35)) {
-                flyingCardAtTarget = true
+
+    @MainActor
+    private func playRemoteMove(_ move: RemoteCardMove) async {
+        if let hand = playerHandFrames[move.hand.playerId] {
+            // Leave room for the card just below the count, clear of the name and table.
+            let player = CGPoint(x: hand.midX, y: hand.maxY + 16)
+            let cardFlight: CardFlight?
+            switch move.action {
+            case .drawFromStock:
+                cardFlight = drawPileFrame.map {
+                    CardFlight(face: .back, source: $0.center, target: player, sourceScale: 1, targetScale: 0.22)
+                }
+            case .drawFromDiscard(let card, _):
+                cardFlight = discardPileFrame.map {
+                    CardFlight(face: .front(card), source: $0.center, target: player, sourceScale: 1, targetScale: 0.22)
+                }
+            case .discard(let card, _):
+                cardFlight = discardPileFrame.map {
+                    CardFlight(face: .front(card), source: player, target: $0.center, sourceScale: 0.22, targetScale: 1)
+                }
+            }
+
+            if let cardFlight {
+                await play(cardFlight) { remoteFlightStarted = true }
             }
         }
-        
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            flyingCard = nil
-            flyingCardAtTarget = false
-        }
+
+        guard !Task.isCancelled, remoteMoves.first?.id == move.id else { return }
+        flight = nil
+        remoteFlightStarted = false
+        remoteMoves.removeFirst()
     }
+
+    private static let displayInterval: UInt64 = 20_000_000
+    private static let flightDuration = 0.34
+
+    @MainActor
+    private func play(_ cardFlight: CardFlight, onStart: () -> Void) async {
+        guard !reduceMotion else { return }
+        flightProgress = 0
+        flight = cardFlight
+        onStart()
+        // Give SwiftUI a display pass at the source before changing the progress.
+        try? await Task.sleep(nanoseconds: Self.displayInterval)
+        guard !Task.isCancelled else { return }
+        withAnimation(.easeInOut(duration: Self.flightDuration)) { flightProgress = 1 }
+        try? await Task.sleep(nanoseconds: UInt64(Self.flightDuration * 1_000_000_000) + Self.displayInterval)
+    }
+
+    private func resetCardAnimations() {
+        localMove = nil
+        remoteMoves.removeAll()
+        flight = nil
+        localPhase = .waiting
+        remoteFlightStarted = false
+    }
+}
+
+private extension CGRect {
+    var center: CGPoint { CGPoint(x: midX, y: midY) }
 }
 
 struct GameView_Previews: PreviewProvider {

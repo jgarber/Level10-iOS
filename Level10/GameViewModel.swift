@@ -5,8 +5,26 @@
 //  Created by Dennis Beatty on 5/22/22.
 //
 
+import Combine
 import Foundation
 import SwiftUI
+
+struct RemoteHandChange {
+    let playerId: String
+    let previousCount: Int
+}
+
+struct RemoteCardMove: Identifiable {
+    enum Action {
+        case drawFromStock
+        case drawFromDiscard(Card, revealed: Card?)
+        case discard(Card, previous: Card?)
+    }
+
+    let id = UUID()
+    let hand: RemoteHandChange
+    let action: Action
+}
 
 class GameViewModel: ObservableObject {
     @Published var connectedPlayers = Set<String>()
@@ -31,6 +49,11 @@ class GameViewModel: ObservableObject {
     @Published var unsupportedVersion = false
     @Published var waitingOnAction = false
     
+    let remoteCardMoves = PassthroughSubject<RemoteCardMove, Never>()
+    @Published private(set) var pendingRemoteDiscard: RemoteHandChange?
+    @Published private(set) var pendingRemoteDraw: Card?
+    @Published private(set) var cardAnimationReset = UUID()
+
     var completedLevel = false
     var drawnCard: Card?
     var hasDrawn = false
@@ -210,24 +233,6 @@ class GameViewModel: ObservableObject {
         return self.players.first(where: { $0.id == id })
     }
     
-    func skipPlayer(id playerId: String) {
-        if !settings.skipNextPlayer,
-           skippablePlayers.contains(playerId),
-           selectedCards.count == 1,
-           let card = selectedCards.first,
-           card.value == .skip {
-            Task {
-                do {
-                    try await NetworkManager.shared.discardCard(card: card, playerToSkip: playerId)
-                } catch {
-                    print("Error received when skipping player", error)
-                }
-            }
-        } else {
-            print("Could not specify player to skip")
-        }
-    }
-    
     func toggleIndexSelected(_ index: Int) {
         if selectedIndices.contains(index) {
             selectedIndices.remove(index)
@@ -263,7 +268,14 @@ class GameViewModel: ObservableObject {
         }
     }
     
+    private func resetCardAnimations() {
+        pendingRemoteDiscard = nil
+        pendingRemoteDraw = nil
+        cardAnimationReset = UUID()
+    }
+
     private func reset() {
+        resetCardAnimations()
         saveJoinCode(nil)
         
         completedLevel = false
@@ -379,6 +391,8 @@ class GameViewModel: ObservableObject {
     @objc private func onCurrentPlayerUpdate(_ notification: Notification) {
         guard let player = notification.userInfo?["player"] as? String else { return }
         DispatchQueue.main.async { [self] in
+            pendingRemoteDiscard = nil
+            pendingRemoteDraw = nil
             currentPlayer = player
             hasDrawn = false
             
@@ -417,7 +431,20 @@ class GameViewModel: ObservableObject {
     
     @objc private func onDiscardTopChange(_ notification: Notification) {
         let discardTop = notification.userInfo?["discardTop"] as? Card
-        DispatchQueue.main.async { self.discardPileTopCard = discardTop }
+        DispatchQueue.main.async { [self] in
+            // The server emits discard top before the draw count, and after the discard count.
+            if let hand = pendingRemoteDiscard {
+                if let discardTop {
+                    remoteCardMoves.send(RemoteCardMove(
+                        hand: hand, action: .discard(discardTop, previous: discardPileTopCard)
+                    ))
+                }
+                pendingRemoteDiscard = nil
+            } else if let currentPlayer, currentPlayer != UserManager.shared.id {
+                pendingRemoteDraw = discardPileTopCard
+            }
+            discardPileTopCard = discardTop
+        }
     }
     
     @objc private func onDrawCard(_ notification: Notification) {
@@ -481,6 +508,7 @@ class GameViewModel: ObservableObject {
         
         DispatchQueue.main.async { [self] in
             completedLevel = false
+            resetCardAnimations()
             self.currentPlayer = game.currentPlayer
             currentScreen = .game
             discardPileTopCard = game.discardTop
@@ -529,6 +557,7 @@ class GameViewModel: ObservableObject {
         }
         
         DispatchQueue.main.async { [self] in
+            resetCardAnimations()
             completedLevel = table[UserManager.shared.id!] != nil
             currentPlayer = game.currentPlayer
             currentScreen = playersReady.contains(UserManager.shared.id ?? "") ? .scoring : .game
@@ -555,7 +584,22 @@ class GameViewModel: ObservableObject {
     
     @objc private func onHandCountsUpdated(_ notification: Notification) {
         guard let handCounts = notification.userInfo?["handCounts"] as? [String: Int] else { return }
-        DispatchQueue.main.async { self.handCounts = handCounts }
+        DispatchQueue.main.async { [self] in
+            if let playerId = currentPlayer, playerId != UserManager.shared.id,
+               let previousCount = self.handCounts[playerId], let count = handCounts[playerId] {
+                let hand = RemoteHandChange(playerId: playerId, previousCount: previousCount)
+                if count == previousCount + 1 {
+                    let action = pendingRemoteDraw.map {
+                        RemoteCardMove.Action.drawFromDiscard($0, revealed: discardPileTopCard)
+                    } ?? .drawFromStock
+                    remoteCardMoves.send(RemoteCardMove(hand: hand, action: action))
+                } else if count == previousCount - 1 {
+                    pendingRemoteDiscard = hand
+                }
+            }
+            pendingRemoteDraw = nil
+            self.handCounts = handCounts
+        }
     }
     
     @objc private func onHandUpdate(_ notification: Notification) {
@@ -665,6 +709,7 @@ class GameViewModel: ObservableObject {
         
         DispatchQueue.main.async { [self] in
             completedLevel = false
+            resetCardAnimations()
             currentPlayer = payload.currentPlayer
             currentScreen = .game
             discardPileTopCard = payload.discardTop
@@ -705,7 +750,11 @@ class GameViewModel: ObservableObject {
     
     @objc private func onTableUpdate(_ notification: Notification) {
         guard let table = notification.userInfo?["table"] as? [String: [[Card]]] else { return }
-        DispatchQueue.main.async { self.table = table }
+        DispatchQueue.main.async { [self] in
+            // A table play can also reduce the hand count by one.
+            pendingRemoteDiscard = nil
+            self.table = table
+        }
     }
     
     @objc private func onVersionUnsupported(_ notification: Notification) {
