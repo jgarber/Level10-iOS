@@ -72,6 +72,8 @@ struct ScoreView: View {
                 
                 Spacer()
                 
+                HapticsButton()
+
                 if !inModal {
                     if viewModel.gameOver {
                         Button {

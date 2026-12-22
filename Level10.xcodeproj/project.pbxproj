@@ -31,6 +31,7 @@
 		D7BF72E4283193370051E689 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D7BF72E3283193370051E689 /* Assets.xcassets */; };
 		D7BF72E7283193370051E689 /* Preview Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D7BF72E6283193370051E689 /* Preview Assets.xcassets */; };
 		D7BF72EE2831936F0051E689 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7BF72ED2831936F0051E689 /* HomeView.swift */; };
+		AC1DD50043F44C7EA10BBC01 /* HapticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC1DD50043F44C7EA10BBC02 /* HapticsView.swift */; };
 		D7BF72F0283196020051E689 /* Color+Ext.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7BF72EF283196020051E689 /* Color+Ext.swift */; };
 		D7BF72F4283198080051E689 /* L10Button.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7BF72F3283198080051E689 /* L10Button.swift */; };
 		D7BF72F72831A0420051E689 /* CreateGameView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7BF72F62831A0420051E689 /* CreateGameView.swift */; };
@@ -78,6 +79,7 @@
 		D7BF72E3283193370051E689 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		D7BF72E6283193370051E689 /* Preview Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Preview Assets.xcassets"; sourceTree = "<group>"; };
 		D7BF72ED2831936F0051E689 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
+		AC1DD50043F44C7EA10BBC02 /* HapticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HapticsView.swift; sourceTree = "<group>"; };
 		D7BF72EF283196020051E689 /* Color+Ext.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Color+Ext.swift"; sourceTree = "<group>"; };
 		D7BF72F3283198080051E689 /* L10Button.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = L10Button.swift; sourceTree = "<group>"; };
 		D7BF72F62831A0420051E689 /* CreateGameView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreateGameView.swift; sourceTree = "<group>"; };
@@ -190,6 +192,7 @@
 				D7BF72F62831A0420051E689 /* CreateGameView.swift */,
 				D7BF73022831C17F0051E689 /* GameView.swift */,
 				D7BF72ED2831936F0051E689 /* HomeView.swift */,
+				AC1DD50043F44C7EA10BBC02 /* HapticsView.swift */,
 				D7BF72FA2831A9B50051E689 /* JoinGameView.swift */,
 				D7BF72FC2831B4990051E689 /* LobbyView.swift */,
 				D762F4E0284D6DDF008FADA4 /* ScoreView.swift */,
@@ -343,6 +346,7 @@
 				D7A62F042838820700B8E466 /* Configuration.swift in Sources */,
 				D7C70E68283ABE4400C4A41B /* Notification+Ext.swift in Sources */,
 				D7BF72EE2831936F0051E689 /* HomeView.swift in Sources */,
+				AC1DD50043F44C7EA10BBC01 /* HapticsView.swift in Sources */,
 				D7A82E552895C2B500003846 /* Level.swift in Sources */,
 				D7C70E6A283AC21C00C4A41B /* GameViewModel.swift in Sources */,
 				D7A82E5B2895D9F300003846 /* Errors.swift in Sources */,

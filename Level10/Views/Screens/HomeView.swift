@@ -43,6 +43,8 @@ struct HomeView: View {
                     L10Button(text: "Join Game", type: .primary).padding()
                 }
 
+                HapticsButton()
+
                 Spacer()
             }
         }
