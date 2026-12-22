@@ -8,6 +8,11 @@
 import Foundation
 import SwiftPhoenixClient
 
+enum ChannelRequestError: Error {
+    case timedOut
+    case invalidReply
+}
+
 extension Channel {
     
     func join<T: Decodable, E: Decodable>(with decoder: JSONDecoder = .init(), perform: @escaping (Result<T, E>) -> Void) {
@@ -48,6 +53,42 @@ extension Channel {
         self.push(event.rawValue, payload: payload)
     }
     
+    func request<Reply: Decodable, Rejection: Decodable & Error>(
+        _ event: GameEvent, payload: Payload, with decoder: JSONDecoder, rejection _: Rejection.Type
+    ) async throws -> Reply {
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Reply, Error>) in
+            let lock = NSLock()
+            var pending: CheckedContinuation<Reply, Error>? = continuation
+
+            func finish(_ result: Result<Reply, Error>) {
+                lock.lock()
+                let continuation = pending
+                pending = nil
+                lock.unlock()
+                continuation?.resume(with: result)
+            }
+
+            let request = push(event, payload: payload)
+            request
+                .receive("ok", with: decoder) { (result: Result<Reply, Error>) in
+                    finish(result.mapError { _ in ChannelRequestError.invalidReply })
+                }
+                .receive("error", with: decoder) { (result: Result<Rejection, Error>) in
+                    switch result {
+                    case .success(let error): finish(.failure(error))
+                    case .failure: finish(.failure(ChannelRequestError.invalidReply))
+                    }
+                }
+                .receive("timeout") { _ in finish(.failure(ChannelRequestError.timedOut)) }
+
+            // A malformed reply status can cancel Phoenix's timer without calling a receive hook.
+            DispatchQueue.global().asyncAfter(deadline: .now() + request.timeout) {
+                finish(.failure(ChannelRequestError.timedOut))
+            }
+        }
+    }
+
     @discardableResult
     func push<T: Decodable, E: Decodable>(_ event: GameEvent, payload: Payload, with decoder: JSONDecoder = .init(), perform: @escaping (Result<T, E>) -> Void) -> Push {
         self

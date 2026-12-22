@@ -16,7 +16,7 @@ struct RemoteHandChange {
 
 struct RemoteCardMove: Identifiable {
     enum Action {
-        case drawFromStock
+        case drawFromStock(previous: Card?)
         case drawFromDiscard(Card, revealed: Card?)
         case discard(Card, previous: Card?)
     }
@@ -24,6 +24,11 @@ struct RemoteCardMove: Identifiable {
     let id = UUID()
     let hand: RemoteHandChange
     let action: Action
+}
+
+enum CardAnimationEvent {
+    case reset
+    case move(RemoteCardMove)
 }
 
 class GameViewModel: ObservableObject {
@@ -49,10 +54,9 @@ class GameViewModel: ObservableObject {
     @Published var unsupportedVersion = false
     @Published var waitingOnAction = false
     
-    let remoteCardMoves = PassthroughSubject<RemoteCardMove, Never>()
+    let cardAnimationEvents = PassthroughSubject<CardAnimationEvent, Never>()
     @Published private(set) var pendingRemoteDiscard: RemoteHandChange?
     @Published private(set) var pendingRemoteDraw: Card?
-    @Published private(set) var cardAnimationReset = UUID()
 
     var completedLevel = false
     var drawnCard: Card?
@@ -100,13 +104,10 @@ class GameViewModel: ObservableObject {
         NotificationCenter.default.addObserver(self, selector: #selector(onCurrentPlayerUpdate), name: .currentPlayerDidUpdate, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onAddToTable), name: .didAddToTable, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onCreateGame), name: .didCreateGame, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(onDrawCard), name: .didDrawCard, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onEndGame), name: .didEndGame, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onJoinGame), name: .didJoinGame, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onLeaveGame), name: .didLeaveGame, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onAddToTableError), name: .didReceiveAddToTableError, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(onCardDrawError), name: .didReceiveCardDrawError, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(onDiscardError), name: .didReceiveDiscardError, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onGameCreationError), name: .didReceiveGameCreationError, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onGameStateUpdate), name: .didReceiveGameState, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onPlayersReadyUpdate), name: .didReceivePlayersReadyUpdate, object: nil)
@@ -119,7 +120,6 @@ class GameViewModel: ObservableObject {
         NotificationCenter.default.addObserver(self, selector: #selector(onGameOver), name: .gameDidFinish, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onGameStart), name: .gameDidStart, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onJoinError), name: .gameJoinError, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(onHandUpdate), name: .handDidUpdate, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onRoundFinished), name: .roundDidFinish, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onRoundStart), name: .roundDidStart, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onSkippedPlayersUpdated), name: .skippedPlayersDidUpdate, object: nil)
@@ -271,7 +271,7 @@ class GameViewModel: ObservableObject {
     private func resetCardAnimations() {
         pendingRemoteDiscard = nil
         pendingRemoteDraw = nil
-        cardAnimationReset = UUID()
+        cardAnimationEvents.send(.reset)
     }
 
     private func reset() {
@@ -350,28 +350,24 @@ class GameViewModel: ObservableObject {
         }
     }
     
-    @objc private func onCardDrawError(_ notification: Notification) {
-        guard let error = notification.userInfo?["error"] as? CardDrawError else { return }
+    @MainActor
+    func showDrawError(_ error: CardDrawError) {
+        var message: String
         
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            var message: String
-            
-            switch error {
-            case .alreadyDrawn:
-                message = "You can't draw twice in the same turn silly 😋"
-            case .emptyDiscardPile:
-                message = "What are you trying to draw? The discard pile is empty... 🕵️‍♂️"
-            case .notYourTurn:
-                message = "Watch it bud! It's not your turn yet 😠"
-            case .skip:
-                message = "You can't draw a skip that has already been discarded 😂"
-            case .unrecognized(_):
-                message = "An unexpected error occurred. Please try force quitting the app and then try again 🤯"
-            }
-            
-            withAnimation { self.error = message }
+        switch error {
+        case .alreadyDrawn:
+            message = "You can't draw twice in the same turn silly 😋"
+        case .emptyDiscardPile:
+            message = "What are you trying to draw? The discard pile is empty... 🕵️‍♂️"
+        case .notYourTurn:
+            message = "Watch it bud! It's not your turn yet 😠"
+        case .skip:
+            message = "You can't draw a skip that has already been discarded 😂"
+        case .unrecognized(_):
+            message = "An unexpected error occurred. Please try force quitting the app and then try again 🤯"
         }
+
+        withAnimation { self.error = message }
     }
     
     @objc private func onCreateGame(_ notification: Notification) {
@@ -403,30 +399,25 @@ class GameViewModel: ObservableObject {
         }
     }
     
-    @objc private func onDiscardError(_ notification: Notification) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self,
-                  let error = notification.userInfo?["error"] as? DiscardError
-            else { return }
-            
-            var message: String
-            switch error {
-            case .alreadySkipped:
-                message = "They were already skipped... Continue that vendetta on your next turn instead 😈"
-            case .chooseSkipTarget:
-                message = "I'm not sure what you just did, but I don't like it 🤨"
-            case .needsToDraw:
-                message = "You can't discard when you haven't drawn yet 🤓"
-            case .noCard:
-                message = "You need to select a card in your hand before you can discard it silly 😄"
-            case .notYourTurn:
-                message = "What are you up to? You can't discard when it's not your turn... 🕵️‍♂️"
-            case .unrecognized(_):
-                message = "I'm not sure what you just did, but I don't like it 🤨"
-            }
-            
-            withAnimation { self.error = message }
+    @MainActor
+    func showDiscardError(_ error: DiscardError) {
+        var message: String
+        switch error {
+        case .alreadySkipped:
+            message = "They were already skipped... Continue that vendetta on your next turn instead 😈"
+        case .chooseSkipTarget:
+            message = "I'm not sure what you just did, but I don't like it 🤨"
+        case .needsToDraw:
+            message = "You can't discard when you haven't drawn yet 🤓"
+        case .noCard:
+            message = "You need to select a card in your hand before you can discard it silly 😄"
+        case .notYourTurn:
+            message = "What are you up to? You can't discard when it's not your turn... 🕵️‍♂️"
+        case .unrecognized(_):
+            message = "I'm not sure what you just did, but I don't like it 🤨"
         }
+
+        withAnimation { self.error = message }
     }
     
     @objc private func onDiscardTopChange(_ notification: Notification) {
@@ -435,9 +426,9 @@ class GameViewModel: ObservableObject {
             // The server emits discard top before the draw count, and after the discard count.
             if let hand = pendingRemoteDiscard {
                 if let discardTop {
-                    remoteCardMoves.send(RemoteCardMove(
+                    cardAnimationEvents.send(.move(RemoteCardMove(
                         hand: hand, action: .discard(discardTop, previous: discardPileTopCard)
-                    ))
+                    )))
                 }
                 pendingRemoteDiscard = nil
             } else if let currentPlayer, currentPlayer != UserManager.shared.id {
@@ -447,14 +438,12 @@ class GameViewModel: ObservableObject {
         }
     }
     
-    @objc private func onDrawCard(_ notification: Notification) {
-        guard let newCard = notification.userInfo?["newCard"] as? Card else { return }
+    @MainActor
+    func applyDraw(_ card: Card) {
         HapticManager.playMediumImpact()
-        DispatchQueue.main.async { [self] in
-            drawnCard = newCard
-            self.newCard = newCard
-            hasDrawn = true
-        }
+        drawnCard = card
+        newCard = card
+        hasDrawn = true
     }
     
     @objc private func onEndGame(_ notification: Notification) {
@@ -531,7 +520,7 @@ class GameViewModel: ObservableObject {
     }
     
     @objc private func onGameStateUpdate(_ notification: Notification) {
-        guard var game = notification.userInfo?["game"] as? Game,
+        guard let game = notification.userInfo?["game"] as? Game,
               let handCounts = game.handCounts,
               let remainingPlayers = game.remainingPlayers,
               let roundNumber = game.roundNumber,
@@ -539,32 +528,18 @@ class GameViewModel: ObservableObject {
               let table = game.table
         else { return }
         
-        let hasDrawn = game.hasDrawn ?? false
-        var newCard: Card?
-        if game.hasDrawn ?? false {
-            newCard = game.hand[0]
-            game.hand.remove(at: 0)
-        }
-        
-        game.hand.sort()
-        
-        for groupIndex in tempTable.keys {
-            for card in tempTable[groupIndex]! {
-                if let index = game.hand.firstIndex(of: card) {
-                    game.hand.remove(at: index)
-                }
-            }
-        }
-        
-        DispatchQueue.main.async { [self] in
+        DispatchQueue.main.async { [self, game] in
+            var serverHand = game.hand
+            let hasDrawn = game.hasDrawn ?? false
+            let newCard = hasDrawn && !serverHand.isEmpty ? serverHand.removeFirst() : nil
             resetCardAnimations()
-            completedLevel = table[UserManager.shared.id!] != nil
+            completedLevel = UserManager.shared.id.map { table[$0] != nil } ?? false
             currentPlayer = game.currentPlayer
             currentScreen = playersReady.contains(UserManager.shared.id ?? "") ? .scoring : .game
             discardPileTopCard = game.discardTop
             drawnCard = newCard
             gameOver = game.gameOver ?? false
-            hand = game.hand
+            hand = sortedHandExcludingStagedCards(serverHand)
             self.handCounts = handCounts
             self.hasDrawn = hasDrawn
             levels = game.levels
@@ -591,8 +566,8 @@ class GameViewModel: ObservableObject {
                 if count == previousCount + 1 {
                     let action = pendingRemoteDraw.map {
                         RemoteCardMove.Action.drawFromDiscard($0, revealed: discardPileTopCard)
-                    } ?? .drawFromStock
-                    remoteCardMoves.send(RemoteCardMove(hand: hand, action: action))
+                    } ?? .drawFromStock(previous: discardPileTopCard)
+                    cardAnimationEvents.send(.move(RemoteCardMove(hand: hand, action: action)))
                 } else if count == previousCount - 1 {
                     pendingRemoteDiscard = hand
                 }
@@ -602,25 +577,25 @@ class GameViewModel: ObservableObject {
         }
     }
     
-    @objc private func onHandUpdate(_ notification: Notification) {
-        guard var hand = notification.userInfo?["hand"] as? [Card] else { return }
-        for groupIndex in tempTable.keys {
-            for card in tempTable[groupIndex]! {
-                if let index = hand.firstIndex(of: card) {
-                    hand.remove(at: index)
-                }
+    @MainActor
+    func applyDiscard(hand: [Card]) {
+        drawnCard = nil
+        newCard = nil
+        self.hand = sortedHandExcludingStagedCards(hand)
+        selectedIndices.removeAll()
+        newCardSelected = false
+    }
+
+    private func sortedHandExcludingStagedCards(_ cards: [Card]) -> [Card] {
+        var cards = cards
+        for card in tempTable.values.joined() {
+            if let index = cards.firstIndex(of: card) {
+                cards.remove(at: index)
             }
         }
-        
-        DispatchQueue.main.async { [self] in
-            drawnCard = nil
-            newCard = nil
-            self.hand = hand.sorted()
-            selectedIndices.removeAll()
-            newCardSelected = false
-        }
+        return cards.sorted()
     }
-    
+
     @objc private func onJoinError(_ notification: Notification) {
         guard let joinError = notification.userInfo?["error"] as? GameConnectError else { return }
         HapticManager.playError()

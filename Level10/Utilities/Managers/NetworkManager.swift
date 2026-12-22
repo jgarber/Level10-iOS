@@ -200,55 +200,31 @@ final class NetworkManager {
         }
     }
     
-    /**
-     Discards a card from the player's hand.
-     
-     - Throws: `NetworkError.socketNotConnected` if the socket wasn't properly created for some reason.
-     */
-    func discardCard(card: Card, playerToSkip: String?) async throws {
-        guard let socket = socket, let channel = gameChannel else { throw NetworkError.socketNotConnected }
-        if !socket.isConnected { try await connectSocket() }
-        
+    func discardCard(card: Card, playerToSkip: String?) async throws -> [Card] {
         let params = DiscardParams(card: card, playerToSkip: playerToSkip)
-        
-        try await withCheckedThrowingContinuation { continuation in
-            channel.push(.discard, payload: params.toDict(), with: decoder) { (result: Result<HandUpdatedPayload, DiscardError>) in
-                switch result {
-                case .success(let payload):
-                    NotificationCenter.default.post(name: .handDidUpdate, object: nil, userInfo: ["hand": payload.hand])
-                    continuation.resume()
-                case .failure(let error):
-                    NotificationCenter.default.post(name: .didReceiveDiscardError, object: nil, userInfo: ["error": error])
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
+        let reply: HandUpdatedPayload = try await requestCardMove(
+            .discard, payload: params.toDict(), rejection: DiscardError.self
+        )
+        return reply.hand
     }
-    
-    /**
-     Draws a card from either the draw pile or the discard pile.
-     
-     - Throws: `NetworkError.socketNotConnected` if the socket wasn't properly created for some reason.
-     */
+
     func drawCard(source: DrawSource) async throws -> Card {
-        guard let socket = socket, let channel = gameChannel else { throw NetworkError.socketNotConnected }
-        if !socket.isConnected { try await connectSocket() }
         let params = DrawCardParams(source: source)
-        
-        return try await withCheckedThrowingContinuation { continuation in
-            channel.push(.drawCard, payload: params.toDict(), with: decoder) { (result: Result<CardPayload, CardDrawError>) in
-                switch result {
-                case .success(let payload):
-                    NotificationCenter.default.post(name: .didDrawCard, object: nil, userInfo: ["newCard": payload.card])
-                    continuation.resume(returning: payload.card)
-                case .failure(let error):
-                    NotificationCenter.default.post(name: .didReceiveCardDrawError, object: nil, userInfo: ["error": error])
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
+        let reply: CardPayload = try await requestCardMove(
+            .drawCard, payload: params.toDict(), rejection: CardDrawError.self
+        )
+        return reply.card
     }
-    
+
+    private func requestCardMove<Reply: Decodable, Rejection: Decodable & Error>(
+        _ event: GameEvent, payload: Payload, rejection: Rejection.Type
+    ) async throws -> Reply {
+        guard let socket, let channel = gameChannel else { throw NetworkError.socketNotConnected }
+        if !socket.isConnected { try await connectSocket() }
+        guard gameChannel === channel else { throw CancellationError() }
+        return try await channel.request(event, payload: payload, with: decoder, rejection: rejection)
+    }
+
     /**
      Leaves the game once it is complete and clears all the state.
      */
@@ -327,6 +303,13 @@ final class NetworkManager {
         }
     }
     
+    func refreshGameState() {
+        guard socket?.isConnected == true, let channel = gameChannel,
+              channel.topic.hasPrefix("game:") else { return }
+        // Joining again requests the latest state. An unconfirmed move is never replayed.
+        connectToGame(joinCode: String(channel.topic.dropFirst("game:".count)), completionHandler: nil)
+    }
+
     /**
      Sends the device's token to the server to allow for push notifications to be received.
      */
