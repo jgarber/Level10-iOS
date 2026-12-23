@@ -78,6 +78,7 @@ private enum CardLocation: Hashable {
     case stock, discard, newCard, handArea
     case handCard(Int)
     case opponent(String)
+    case tableGroup(String, Int)
 }
 
 private struct CardFramesKey: PreferenceKey {
@@ -103,7 +104,9 @@ struct GameView: View {
     @EnvironmentObject var viewModel: GameViewModel
     @State var displayScores = false
     @State private var cardFrames: [CardLocation: CGRect] = [:]
-    @State private var flight: CardFlight?
+    @State private var flights: [CardFlight] = []
+    @State private var landingTableMove: UUID?
+    @State private var selectedTableSources: [(card: Card, center: CGPoint)] = []
     @State private var flightProgress: CGFloat = 0
     @State private var localMove: LocalCardMove?
     @State private var remoteMoves: [RemoteCardMove] = []
@@ -291,7 +294,7 @@ struct GameView: View {
                 .allowsHitTesting(!boardBusy)
             }
 
-            if let flight {
+            ForEach(Array(flights.enumerated()), id: \.offset) { _, flight in
                 FlyingCardView(flight: flight, progress: flightProgress)
             }
 
@@ -455,10 +458,10 @@ struct GameView: View {
         }
 
         switch remoteMoves.first?.action {
-        case .drawFromStock(let previous), .discard(_, let previous):
+        case .drawFromStock(let previous), .discard(_, let previous), .addToTable(_, let previous):
             return previous
         case .drawFromDiscard(let drawn, let revealed):
-            return localMove == nil && flight != nil ? revealed : drawn
+            return localMove == nil && !flights.isEmpty ? revealed : drawn
         case nil:
             return viewModel.pendingRemoteDraw ?? viewModel.discardPileTopCard
         }
@@ -475,14 +478,31 @@ struct GameView: View {
         return viewModel.handCounts[playerId]
     }
 
+    private func tableGroupPresentation(_ playerId: String, index: Int, cards: [Card]) -> (cards: [Card], hidden: Set<Int>) {
+        for move in remoteMoves {
+            guard case .addToTable(let addition, _) = move.action,
+                  addition.playerId == playerId, addition.groupIndex == index else { continue }
+            if landingTableMove == move.id {
+                return (addition.after, Set(addition.addedIndices))
+            }
+            return (addition.before, [])
+        }
+        return (cards, [])
+    }
+
+    private func tableSlotWidth(groupWidth: CGFloat, cardCount: Int) -> CGFloat {
+        (groupWidth - 10) / CGFloat(cardCount)
+    }
+
     private func playerTable(_ playerId: String) -> some View {
         HStack(spacing: 6) {
             let levelGroups = viewModel.levelGroups(player: playerId)
             
             if let playerTable = viewModel.table[playerId] {
                 ForEach(levelGroups.indices, id: \.self) { index in
-                    let group = playerTable[index]
-                    
+                    let presentation = tableGroupPresentation(playerId, index: index, cards: playerTable[index])
+                    let group = presentation.cards
+
                     Button {
                         onTapPlayerTable(playerId: playerId, groupIndex: index)
                     } label: {
@@ -495,7 +515,8 @@ struct GameView: View {
                                             ForEach(group.indices, id: \.self) { cardIndex in
                                                 CardView(card: group[cardIndex])
                                                     .scaleEffect(0.25)
-                                                    .frame(width: (geometry.size.width - 10) / CGFloat(group.count))
+                                                    .frame(width: tableSlotWidth(groupWidth: geometry.size.width, cardCount: group.count))
+                                                    .opacity(presentation.hidden.contains(cardIndex) ? 0 : 1)
                                             }
                                         }
                                         .frame(width: geometry.size.width - 20, height: 40)
@@ -505,6 +526,7 @@ struct GameView: View {
                         }
                         .frame(height: 40)
                     }
+                    .recordCardFrame(.tableGroup(playerId, index))
                 }
             } else {
                 ForEach(levelGroups.indices, id: \.self) { i in
@@ -701,6 +723,15 @@ struct GameView: View {
         if !viewModel.completedLevel && playerId == UserManager.shared.id {
             onTapSelfTable(groupIndex: groupIndex)
         } else {
+            selectedTableSources = viewModel.selectedIndices.compactMap { index in
+                guard viewModel.hand.indices.contains(index),
+                      let center = cardFrames[.handCard(index)]?.center else { return nil }
+                return (viewModel.hand[index], center)
+            }
+            if viewModel.newCardSelected, let card = viewModel.newCard,
+               let center = cardFrames[.newCard]?.center {
+                selectedTableSources.append((card, center))
+            }
             viewModel.addToPlayerTable(playerId: playerId, index: groupIndex)
         }
     }
@@ -744,7 +775,7 @@ struct GameView: View {
                 guard isPlaying(move) else { return }
                 if localPhase == .flying {
                     // Commit the pile and remove the overlay before reflowing the hand.
-                    flight = nil
+                    flights = []
                     localPhase = .landed
                     try? await Task.sleep(nanoseconds: Self.displayInterval)
                 }
@@ -765,7 +796,7 @@ struct GameView: View {
         }
 
         guard isPlaying(move) else { return }
-        flight = nil
+        flights = []
         let reflow = localPhase == .landed && !reduceMotion
         withAnimation(reflow ? .easeInOut(duration: 0.2) : nil) {
             localMove = nil
@@ -779,7 +810,9 @@ struct GameView: View {
 
     @MainActor
     private func playRemoteMove(_ move: RemoteCardMove) async {
-        if let hand = cardFrames[.opponent(move.hand.playerId)] {
+        if case .addToTable(let addition, _) = move.action {
+            await playTableAddition(addition, move: move)
+        } else if let hand = cardFrames[.opponent(move.hand.playerId)] {
             // Leave room for the card just below the count, clear of the name and table.
             let player = CGPoint(x: hand.midX, y: hand.maxY + 16)
             let face: FlyingCardFace
@@ -792,6 +825,8 @@ struct GameView: View {
                 (face, pile, drawing) = (.front(card), .discard, true)
             case .discard(let card, _):
                 (face, pile, drawing) = (.front(card), .discard, false)
+            case .addToTable:
+                return
             }
 
             if let pile = cardFrames[pile]?.center {
@@ -801,7 +836,8 @@ struct GameView: View {
         }
 
         guard !Task.isCancelled, remoteMoves.first?.id == move.id else { return }
-        flight = nil
+        flights = []
+        landingTableMove = nil
         remoteMoves.removeFirst()
         if remoteMoves.isEmpty, stockDrawQueued {
             stockDrawQueued = false
@@ -809,14 +845,42 @@ struct GameView: View {
         }
     }
 
+    @MainActor
+    private func playTableAddition(_ addition: TableAddition, move: RemoteCardMove) async {
+        let local = move.hand.playerId == UserManager.shared.id
+        var sources = local ? selectedTableSources : []
+        if local { selectedTableSources.removeAll() }
+
+        guard !reduceMotion, let target = cardFrames[.tableGroup(addition.playerId, addition.groupIndex)],
+              let hand = cardFrames[.opponent(move.hand.playerId)] else { return }
+        let handCenter = CGPoint(x: hand.midX, y: hand.maxY + 16)
+        let distance = tableSlotWidth(groupWidth: target.width, cardCount: addition.after.count) - 1
+        let middle = CGFloat(addition.after.count - 1) / 2
+        let cards = addition.addedIndices.map { index in
+            let card = addition.after[index]
+            let source = sources.firstIndex { $0.card == card }.map { sources.remove(at: $0).center }
+            let destination = CGPoint(x: target.midX + (CGFloat(index) - middle) * distance, y: target.midY)
+            return CardFlight(face: .front(card), source: source ?? handCenter, target: destination,
+                              sourceScale: source == nil ? 0.22 : 0.65, targetScale: 0.25)
+        }
+
+        landingTableMove = move.id
+        await play(cards)
+    }
+
     private static let displayInterval: UInt64 = 20_000_000
     private static let flightDuration = 0.34
 
     @MainActor
     private func play(_ cardFlight: CardFlight) async {
+        await play([cardFlight])
+    }
+
+    @MainActor
+    private func play(_ cardFlights: [CardFlight]) async {
         guard !reduceMotion else { return }
         flightProgress = 0
-        flight = cardFlight
+        flights = cardFlights
         if localMove != nil { localPhase = .flying }
         // Give SwiftUI a display pass at the source before changing the progress.
         try? await Task.sleep(nanoseconds: Self.displayInterval)
@@ -829,7 +893,9 @@ struct GameView: View {
         localMove = nil
         remoteMoves.removeAll()
         stockDrawQueued = false
-        flight = nil
+        flights = []
+        landingTableMove = nil
+        selectedTableSources.removeAll()
         localPhase = .waiting
     }
 }

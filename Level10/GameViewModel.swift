@@ -14,11 +14,39 @@ struct RemoteHandChange {
     let previousCount: Int
 }
 
+struct TableAddition {
+    let playerId: String
+    let groupIndex: Int
+    let before: [Card]
+    let after: [Card]
+    let addedIndices: [Int]
+
+    init?(playerId: String, groupIndex: Int, before: [Card], after: [Card]) {
+        guard after.count > before.count else { return nil }
+
+        // Runs can be reordered by the server and multiple copies can have the same face.
+        var remaining = before
+        let addedIndices = after.indices.filter { index in
+            guard let existing = remaining.firstIndex(of: after[index]) else { return true }
+            remaining.remove(at: existing)
+            return false
+        }
+        guard remaining.isEmpty else { return nil }
+
+        self.playerId = playerId
+        self.groupIndex = groupIndex
+        self.before = before
+        self.after = after
+        self.addedIndices = addedIndices
+    }
+}
+
 struct RemoteCardMove: Identifiable {
     enum Action {
         case drawFromStock(previous: Card?)
         case drawFromDiscard(Card, revealed: Card?)
         case discard(Card, previous: Card?)
+        case addToTable(TableAddition, previous: Card?)
     }
 
     let id = UUID()
@@ -726,7 +754,20 @@ class GameViewModel: ObservableObject {
     @objc private func onTableUpdate(_ notification: Notification) {
         guard let table = notification.userInfo?["table"] as? [String: [[Card]]] else { return }
         DispatchQueue.main.async { [self] in
-            // A table play can also reduce the hand count by one.
+            if let playerId = currentPlayer, let count = handCounts[playerId] {
+                for (owner, groups) in table {
+                    guard let previousGroups = self.table[owner] else { continue }
+                    for index in groups.indices where previousGroups.indices.contains(index) {
+                        guard let addition = TableAddition(playerId: owner, groupIndex: index,
+                                                          before: previousGroups[index], after: groups[index])
+                        else { continue }
+                        let hand = RemoteHandChange(playerId: playerId, previousCount: count + addition.addedIndices.count)
+                        cardAnimationEvents.send(.move(RemoteCardMove(
+                            hand: hand, action: .addToTable(addition, previous: discardPileTopCard)
+                        )))
+                    }
+                }
+            }
             pendingRemoteDiscard = nil
             self.table = table
         }
