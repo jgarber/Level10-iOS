@@ -107,6 +107,7 @@ struct GameView: View {
     @State private var flightProgress: CGFloat = 0
     @State private var localMove: LocalCardMove?
     @State private var remoteMoves: [RemoteCardMove] = []
+    @State private var stockDrawQueued = false
     @State private var localPhase = LocalFlightPhase.waiting
 
     private enum LocalFlightPhase {
@@ -119,6 +120,15 @@ struct GameView: View {
     private let handSpacing: CGFloat = 8
 
     private var boardBusy: Bool { localMove != nil || !remoteMoves.isEmpty }
+
+    private var canDrawFromStock: Bool {
+        viewModel.currentPlayer != nil && viewModel.isCurrentPlayer
+            && !viewModel.hasDrawn && viewModel.roundWinner == nil
+    }
+
+    private var canQueueStockDraw: Bool {
+        localMove == nil && !remoteMoves.isEmpty && !stockDrawQueued && canDrawFromStock
+    }
 
     private var localDiscard: LocalCardMove.Discard? {
         guard case .discard(let discard) = localMove?.action else { return nil }
@@ -180,6 +190,7 @@ struct GameView: View {
                     }
                 }
                 .padding(.horizontal)
+                .allowsHitTesting(!boardBusy)
                 
                 Spacer()
                 
@@ -194,6 +205,7 @@ struct GameView: View {
                         CardBackView()
                     }
                     .recordCardFrame(.stock)
+                    .allowsHitTesting(!boardBusy || canQueueStockDraw)
                     
                     Spacer()
                     
@@ -216,6 +228,7 @@ struct GameView: View {
                         }
                     }
                     .recordCardFrame(.discard)
+                    .allowsHitTesting(!boardBusy)
                     
                     Spacer()
                 }
@@ -228,6 +241,7 @@ struct GameView: View {
                     self.ownTable()
                         .frame(maxHeight: 100)
                         .padding(smallSize ? .horizontal : .all)
+                        .allowsHitTesting(!boardBusy)
                 }
                 
                 // MARK: Player hand
@@ -274,8 +288,8 @@ struct GameView: View {
                 .recordCardFrame(.handArea)
                 .padding(.horizontal)
                 .padding(.bottom)
+                .allowsHitTesting(!boardBusy)
             }
-            .allowsHitTesting(!boardBusy)
 
             if let flight {
                 FlyingCardView(flight: flight, progress: flightProgress)
@@ -665,6 +679,11 @@ struct GameView: View {
     }
 
     private func onTapDrawPile() {
+        if boardBusy {
+            if canQueueStockDraw { stockDrawQueued = true }
+            return
+        }
+
         guard viewModel.currentPlayer == UserManager.shared.id else {
             withAnimation { viewModel.error = "Watch it bud! It's not your turn yet 😠" }
             return
@@ -784,6 +803,10 @@ struct GameView: View {
         guard !Task.isCancelled, remoteMoves.first?.id == move.id else { return }
         flight = nil
         remoteMoves.removeFirst()
+        if remoteMoves.isEmpty, stockDrawQueued {
+            stockDrawQueued = false
+            if canDrawFromStock { drawCard(source: .drawPile) }
+        }
     }
 
     private static let displayInterval: UInt64 = 20_000_000
@@ -805,6 +828,7 @@ struct GameView: View {
     private func resetCardAnimations() {
         localMove = nil
         remoteMoves.removeAll()
+        stockDrawQueued = false
         flight = nil
         localPhase = .waiting
     }
