@@ -839,6 +839,9 @@ struct GameView: View {
         flights = []
         landingTableMove = nil
         remoteMoves.removeFirst()
+        if case .addToTable = move.action, move.hand.playerId != UserManager.shared.id {
+            HapticManager.playSoftImpact()
+        }
         if remoteMoves.isEmpty, stockDrawQueued {
             stockDrawQueued = false
             if canDrawFromStock { drawCard(source: .drawPile) }

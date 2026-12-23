@@ -20,6 +20,11 @@ struct HapticManager {
         let generator = UIImpactFeedbackGenerator(style: .light)
         generator.impactOccurred()
     }
+
+    static func playSoftImpact() {
+        let generator = UIImpactFeedbackGenerator(style: .soft)
+        generator.impactOccurred()
+    }
     
     static func playMediumImpact() {
         let generator = UIImpactFeedbackGenerator(style: .medium)
