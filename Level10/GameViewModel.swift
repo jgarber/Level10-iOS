@@ -737,7 +737,6 @@ class GameViewModel: ObservableObject {
     }
     
     @objc private func onSetTable(_ notification: Notification) {
-        HapticManager.playSuccess()
         SoundManager.shared.playSuccess()
         DispatchQueue.main.async {
             self.completedLevel = true
@@ -769,7 +768,11 @@ class GameViewModel: ObservableObject {
                 }
             }
             pendingRemoteDiscard = nil
+            let playerLaidDownLevel = table.keys.contains { self.table[$0] == nil }
             self.table = table
+            if playerLaidDownLevel {
+                HapticManager.playMeld()
+            }
         }
     }
     
